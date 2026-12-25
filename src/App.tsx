@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { HarleyEngineHost } from "./audio/engineHost";
-import type { Gear } from "./dsp/drivetrain";
+import { AudioScopeCanvas } from "./components/AudioScopeCanvas";
+import { ControlPanel } from "./components/ControlPanel";
+import { DrivetrainDeck } from "./components/DrivetrainDeck";
+import { EngineSimCanvas } from "./components/EngineSimCanvas";
+import { ThrottleGrip } from "./components/ThrottleGrip";
 import {
   DEFAULT_CONFIG,
   DISPLACEMENT_LIMITS,
@@ -10,32 +14,36 @@ import {
 import type {
   EngineConfig,
   EngineGeneration,
-  ExhaustTopology,
-  MufflerProfile,
   TuningStage,
 } from "./types/engine";
 
-const GEARS: Gear[] = [0, 1, 2, 3, 4, 5, 6];
+const TACH_ARC_LENGTH = 94;
 
 export default function App() {
   const hostRef = useRef<HarleyEngineHost | null>(null);
-  const rpmTextRef = useRef<HTMLSpanElement | null>(null);
-  const gearTextRef = useRef<HTMLSpanElement | null>(null);
-  const speedTextRef = useRef<HTMLSpanElement | null>(null);
-  const loadTextRef = useRef<HTMLSpanElement | null>(null);
-  const throttleTextRef = useRef<HTMLSpanElement | null>(null);
-  const clutchTextRef = useRef<HTMLSpanElement | null>(null);
-  const statusTextRef = useRef<HTMLSpanElement | null>(null);
-  const startBtnRef = useRef<HTMLButtonElement | null>(null);
+  const rpmValueRef = useRef<HTMLSpanElement | null>(null);
+  const speedValueRef = useRef<HTMLSpanElement | null>(null);
+  const gearValueRef = useRef<HTMLSpanElement | null>(null);
+  const gearHeaderRef = useRef<HTMLSpanElement | null>(null);
+  const loadValueRef = useRef<HTMLSpanElement | null>(null);
+  const loadFillRef = useRef<HTMLDivElement | null>(null);
+  const clutchFillRef = useRef<HTMLDivElement | null>(null);
+  const tachArcRef = useRef<SVGPathElement | null>(null);
+  const statusChipRef = useRef<HTMLSpanElement | null>(null);
+  const igniteBtnRef = useRef<HTMLButtonElement | null>(null);
+  const noticeRef = useRef<HTMLSpanElement | null>(null);
 
   const [config, setConfig] = useState<EngineConfig>(DEFAULT_CONFIG);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
+  const [activePresetId, setActivePresetId] = useState<string | null>(
+    ENGINE_PRESETS[0].id,
+  );
   const [throttle, setThrottle] = useState(0);
-  const [clutchPull, setClutchPull] = useState(0);
+  const [clutchLever, setClutchLever] = useState(0);
   const [gain, setGain] = useState(0.72);
   const [lockRpm, setLockRpm] = useState(false);
   const [manualRpmValue, setManualRpmValue] = useState(960);
+  const [qsEnabled, setQsEnabled] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     const host = new HarleyEngineHost(DEFAULT_CONFIG);
@@ -45,41 +53,64 @@ export default function App() {
     let rafId = 0;
     const renderTelemetry = () => {
       const snap = host.getSnapshot();
-      if (rpmTextRef.current) {
-        rpmTextRef.current.textContent = `${Math.round(snap.rpm)}`;
+      const gearLabel = snap.gear === 0 ? "N" : `${snap.gear}`;
+      const maxRpm = snap.config.generation === "twin-cam" ? 5900 : 6100;
+      const rpmNorm = Math.min(1, Math.max(0, snap.rpm / maxRpm));
+
+      if (rpmValueRef.current) {
+        rpmValueRef.current.textContent = `${Math.round(snap.rpm)}`;
       }
-      if (gearTextRef.current) {
-        gearTextRef.current.textContent =
-          snap.gear === 0 ? "N" : `${snap.gear}`;
+      if (speedValueRef.current) {
+        speedValueRef.current.textContent = `${Math.round(snap.speedKmh)}`;
       }
-      if (speedTextRef.current) {
-        speedTextRef.current.textContent = `${Math.round(snap.speedKmh)} km/h`;
+      if (gearValueRef.current) {
+        gearValueRef.current.textContent = gearLabel;
       }
-      if (loadTextRef.current) {
-        loadTextRef.current.textContent = `${Math.round(snap.load * 100)}%`;
+      if (gearHeaderRef.current) {
+        gearHeaderRef.current.textContent =
+          gearLabel === "N" ? "NEUTRAL" : `GEAR ${gearLabel}`;
       }
-      if (throttleTextRef.current) {
-        throttleTextRef.current.textContent = `${Math.round(snap.throttle * 100)}%`;
+      if (loadValueRef.current) {
+        loadValueRef.current.textContent = `${Math.round(snap.load * 100)}`;
       }
-      if (clutchTextRef.current) {
-        clutchTextRef.current.textContent = `${Math.round(snap.clutchPull * 100)}%`;
+      if (loadFillRef.current) {
+        loadFillRef.current.style.transform = `scaleX(${snap.load.toFixed(3)})`;
       }
-      if (statusTextRef.current) {
-        statusTextRef.current.textContent = snap.isStalled
+      if (clutchFillRef.current) {
+        clutchFillRef.current.style.transform = `scaleX(${snap.clutchPull.toFixed(3)})`;
+      }
+      if (tachArcRef.current) {
+        tachArcRef.current.style.strokeDashoffset = `${TACH_ARC_LENGTH * (1 - rpmNorm)}`;
+      }
+      if (statusChipRef.current) {
+        const label = snap.isStalled
           ? "STALL"
-          : snap.isRevLimiting
-            ? "CUT"
-            : snap.isRunning
-              ? "RUN"
-              : "OFF";
+          : snap.isCranking
+            ? "CRANK"
+            : snap.isRevLimiting
+              ? "CUT"
+              : snap.isRunning
+                ? "RUN"
+                : "OFF";
+        statusChipRef.current.textContent = label;
+        statusChipRef.current.classList.toggle(
+          "is-lit",
+          snap.isStalled || snap.isRevLimiting || snap.isCranking,
+        );
       }
-      if (startBtnRef.current) {
-        startBtnRef.current.textContent = snap.isRunning
-          ? "Stop Engine"
+      if (noticeRef.current) {
+        noticeRef.current.textContent =
+          snap.shiftNotice ?? (snap.qsEnabled ? "QS READY" : "N-1 CLUTCH");
+      }
+      if (igniteBtnRef.current) {
+        igniteBtnRef.current.textContent = snap.isRunning
+          ? "Stop"
           : snap.isStalled
-            ? "Restart Engine"
-            : "Start Engine";
+            ? "Restart"
+            : "Ignite";
+        igniteBtnRef.current.classList.toggle("is-running", snap.isRunning);
       }
+
       rafId = requestAnimationFrame(renderTelemetry);
     };
 
@@ -92,12 +123,14 @@ export default function App() {
     };
   }, []);
 
-  const applyConfig = (next: EngineConfig) => {
+  const applyConfig = (next: EngineConfig, presetId: string | null = null) => {
     setConfig(next);
+    setActivePresetId(presetId);
     hostRef.current?.updateConfig(next);
   };
 
-  const handleToggleEngine = async () => {
+  const handleToggleEngine = async (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.currentTarget.blur();
     const host = hostRef.current;
     if (!host) return;
 
@@ -111,12 +144,13 @@ export default function App() {
       await host.start();
       host.setGain(gain);
       host.setThrottle(throttle);
-      host.setClutchPull(clutchPull);
+      host.setClutchPull(clutchLever);
       host.setManualRpm(lockRpm ? manualRpmValue : null);
+      host.setQuickshifter(qsEnabled);
     } catch (err) {
-      const message =
+      const msg =
         err instanceof Error ? err.message : "Gagal menjalankan audio engine.";
-      setErrorMsg(message);
+      setErrorMsg(msg);
     }
   };
 
@@ -142,8 +176,8 @@ export default function App() {
     hostRef.current?.setThrottle(value);
   };
 
-  const handleClutchChange = (value: number) => {
-    setClutchPull(value);
+  const handleClutchLeverChange = (value: number) => {
+    setClutchLever(value);
     hostRef.current?.setClutchPull(value);
   };
 
@@ -164,269 +198,171 @@ export default function App() {
     }
   };
 
-  const ciLimits = DISPLACEMENT_LIMITS[config.generation];
+  const handleToggleQs = () => {
+    setQsEnabled((prev) => {
+      const next = !prev;
+      hostRef.current?.setQuickshifter(next);
+      return next;
+    });
+  };
+
+  const activePresetNote =
+    ENGINE_PRESETS.find((preset) => preset.id === activePresetId)?.note ?? null;
 
   return (
-    <main
-      style={{
-        maxWidth: 680,
-        margin: "24px auto",
-        fontFamily: "system-ui, sans-serif",
-        padding: "0 16px",
-      }}
-    >
-      <h1>V45 - Smoke Test + Drivetrain</h1>
-
-      <section style={{ marginBottom: 16 }}>
-        <button ref={startBtnRef} type="button" onClick={handleToggleEngine}>
-          Start Engine
-        </button>
-        <span style={{ marginLeft: 12 }}>
-          Status: <strong ref={statusTextRef}>OFF</strong> | RPM:{" "}
-          <strong ref={rpmTextRef}>0</strong> | Gear:{" "}
-          <strong ref={gearTextRef}>N</strong> | Speed:{" "}
-          <strong ref={speedTextRef}>0 km/h</strong>
-        </span>
-        <div>
-          Load: <strong ref={loadTextRef}>0%</strong> | Throttle:{" "}
-          <strong ref={throttleTextRef}>0%</strong> | Clutch Pull:{" "}
-          <strong ref={clutchTextRef}>0%</strong>
-        </div>
-        <p>
-          Space / W: Gas | Shift / C: Kopling | S: Rem | E / Up: Gigi + | Q /
-          Down: Gigi - | N: Netral
-        </p>
-        {errorMsg && <p role="alert">Error: {errorMsg}</p>}
-      </section>
-
-      <section style={{ marginBottom: 16, display: "grid", gap: 8 }}>
-        <h2>Kopling & Transmisi</h2>
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-          <button type="button" onClick={() => hostRef.current?.shiftGear(-1)}>
-            Gigi -
-          </button>
-          {GEARS.map((g) => (
-            <button
-              key={g}
-              type="button"
-              onClick={() => hostRef.current?.setGear(g)}
-            >
-              {g === 0 ? "N" : g}
-            </button>
-          ))}
-          <button type="button" onClick={() => hostRef.current?.shiftGear(1)}>
-            Gigi +
-          </button>
+    <div className="app-shell">
+      <header className="panel topbar">
+        <div className="brand-group">
+          <span className="brand-mark">V45</span>
+          <span className="brand-sub">Twin Cam / M8 Synth</span>
         </div>
 
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            gap: 8,
-            alignItems: "center",
-          }}
-        >
-          <button
-            type="button"
-            onPointerDown={() => hostRef.current?.setClutchPull(1)}
-            onPointerUp={() => hostRef.current?.setClutchPull(clutchPull)}
-            onPointerLeave={() => hostRef.current?.setClutchPull(clutchPull)}
-            onPointerCancel={() => hostRef.current?.setClutchPull(clutchPull)}
-          >
-            Tahan Kopling
-          </button>
-          <button
-            type="button"
-            onPointerDown={() => hostRef.current?.setBrake(1)}
-            onPointerUp={() => hostRef.current?.setBrake(0)}
-            onPointerLeave={() => hostRef.current?.setBrake(0)}
-            onPointerCancel={() => hostRef.current?.setBrake(0)}
-          >
-            Tahan Rem
-          </button>
-          <label>
-            Kopling Lever: {Math.round(clutchPull * 100)}%{" "}
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.01}
-              value={clutchPull}
-              onChange={(e) => handleClutchChange(Number(e.target.value))}
-            />
-          </label>
-        </div>
-      </section>
-
-      <section style={{ marginBottom: 16 }}>
-        <h2>Preset</h2>
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+        <nav className="preset-strip" aria-label="Engine Presets">
           {ENGINE_PRESETS.map((preset) => (
             <button
               key={preset.id}
               type="button"
-              onClick={() => applyConfig(preset.config)}
+              className={`btn-rect ${activePresetId === preset.id ? "is-active" : ""}`}
+              onClick={() => applyConfig(preset.config, preset.id)}
             >
               {preset.name}
             </button>
           ))}
+        </nav>
+
+        <div className="top-actions">
+          <label className="gain-control">
+            <span>VOL</span>
+            <input
+              className="range-flat"
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              value={gain}
+              onChange={(e) => handleGainChange(Number(e.target.value))}
+            />
+          </label>
+          <button
+            ref={igniteBtnRef}
+            type="button"
+            className="btn-rect btn-ignite"
+            onClick={handleToggleEngine}
+          >
+            Ignite
+          </button>
         </div>
-      </section>
+      </header>
 
-      <section style={{ display: "grid", gap: 10 }}>
-        <h2>Parameter</h2>
+      <main className="workspace">
+        <ControlPanel
+          config={config}
+          activePresetNote={activePresetNote}
+          lockRpm={lockRpm}
+          manualRpmValue={manualRpmValue}
+          onConfigChange={(next) => applyConfig(next)}
+          onGenerationChange={handleGenerationChange}
+          onStageChange={handleStageChange}
+          onLockRpmToggle={handleLockRpmToggle}
+          onManualRpmChange={handleManualRpmChange}
+        />
 
-        <label>
-          Generation:{" "}
-          <select
-            value={config.generation}
-            onChange={(e) =>
-              handleGenerationChange(e.target.value as EngineGeneration)
-            }
-          >
-            <option value="twin-cam">Twin Cam</option>
-            <option value="m8">Milwaukee-Eight (M8)</option>
-          </select>
-        </label>
+        <div className="center-column">
+          <section className="panel telemetry-strip">
+            <div className="tele-cell">
+              <div className="tele-main">
+                <span className="tele-label">RPM</span>
+                <span ref={statusChipRef} className="status-chip">
+                  OFF
+                </span>
+              </div>
+              <div className="tele-main">
+                <span ref={rpmValueRef} className="tele-value">
+                  0
+                </span>
+                <svg
+                  width="54"
+                  height="32"
+                  viewBox="0 0 64 38"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M 6 34 A 26 26 0 0 1 58 34"
+                    fill="none"
+                    stroke="#242424"
+                    strokeWidth="3"
+                  />
+                  <path
+                    ref={tachArcRef}
+                    d="M 6 34 A 26 26 0 0 1 58 34"
+                    fill="none"
+                    stroke="#efefef"
+                    strokeWidth="3"
+                    strokeDasharray={TACH_ARC_LENGTH}
+                    strokeDashoffset={TACH_ARC_LENGTH}
+                  />
+                </svg>
+              </div>
+            </div>
 
-        <label>
-          Exhaust:{" "}
-          <select
-            value={config.topology}
-            onChange={(e) =>
-              applyConfig({
-                ...config,
-                topology: e.target.value as ExhaustTopology,
-              })
-            }
-          >
-            <option value="true-dual">True Dual</option>
-            <option value="two-into-one">2-into-1</option>
-          </select>
-        </label>
+            <div className="tele-cell">
+              <span className="tele-label">Speed</span>
+              <div className="tele-main">
+                <span ref={speedValueRef} className="tele-value">
+                  0
+                </span>
+                <span className="tele-unit">KM/H</span>
+              </div>
+            </div>
 
-        <label>
-          Muffler:{" "}
-          <select
-            value={config.muffler}
-            onChange={(e) =>
-              applyConfig({
-                ...config,
-                muffler: e.target.value as MufflerProfile,
-              })
-            }
-          >
-            <option value="deep-bass">Deep Bass</option>
-            <option value="blaring">Blaring</option>
-          </select>
-        </label>
+            <div className="tele-cell">
+              <span className="tele-label">Gear</span>
+              <span ref={gearValueRef} className="tele-value">
+                N
+              </span>
+            </div>
 
-        <label>
-          Stage:{" "}
-          <select
-            value={config.stage}
-            onChange={(e) =>
-              handleStageChange(Number(e.target.value) as TuningStage)
-            }
-          >
-            <option value={0}>Stage 0 (Stock)</option>
-            <option value={1}>Stage 1</option>
-            <option value={2}>Stage 2 (Cam)</option>
-            <option value={3}>Stage 3 (Bore Up)</option>
-            <option value={4}>Stage 4 (Max)</option>
-          </select>
-        </label>
+            <div className="tele-cell">
+              <span className="tele-label">Engine Load</span>
+              <div className="tele-main">
+                <span ref={loadValueRef} className="tele-value">
+                  0
+                </span>
+                <span className="tele-unit">%</span>
+              </div>
+              <div className="tele-bar-track">
+                <div
+                  ref={loadFillRef}
+                  className="tele-bar-fill"
+                  style={{ transform: "scaleX(0)" }}
+                />
+              </div>
+            </div>
+          </section>
 
-        <label>
-          Displacement: {config.displacementCi} ci{" "}
-          <input
-            type="range"
-            min={ciLimits.min}
-            max={ciLimits.max}
-            step={1}
-            value={config.displacementCi}
-            onChange={(e) =>
-              applyConfig({
-                ...config,
-                displacementCi: Number(e.target.value),
-              })
-            }
+          <EngineSimCanvas hostRef={hostRef} config={config} />
+          <AudioScopeCanvas hostRef={hostRef} />
+          {errorMsg && (
+            <p className="error-banner" role="alert">
+              {errorMsg}
+            </p>
+          )}
+        </div>
+
+        <div className="right-column">
+          <ThrottleGrip value={throttle} onChange={handleThrottleChange} />
+          <DrivetrainDeck
+            hostRef={hostRef}
+            activeGearRef={gearHeaderRef}
+            clutchFillRef={clutchFillRef}
+            noticeRef={noticeRef}
+            clutchLever={clutchLever}
+            qsEnabled={qsEnabled}
+            onClutchLeverChange={handleClutchLeverChange}
+            onToggleQs={handleToggleQs}
           />
-        </label>
-
-        <label>
-          Idle RPM: {config.idleRpm}{" "}
-          <input
-            type="range"
-            min={750}
-            max={1250}
-            step={10}
-            value={config.idleRpm}
-            onChange={(e) =>
-              applyConfig({ ...config, idleRpm: Number(e.target.value) })
-            }
-          />
-        </label>
-
-        <label>
-          Cam Overlap: {Math.round(config.camOverlap * 100)}%{" "}
-          <input
-            type="range"
-            min={0}
-            max={1}
-            step={0.01}
-            value={config.camOverlap}
-            onChange={(e) =>
-              applyConfig({ ...config, camOverlap: Number(e.target.value) })
-            }
-          />
-        </label>
-
-        <label>
-          Throttle: {Math.round(throttle * 100)}%{" "}
-          <input
-            type="range"
-            min={0}
-            max={1}
-            step={0.01}
-            value={throttle}
-            onChange={(e) => handleThrottleChange(Number(e.target.value))}
-          />
-        </label>
-
-        <label>
-          Gain: {Math.round(gain * 100)}%{" "}
-          <input
-            type="range"
-            min={0}
-            max={1}
-            step={0.01}
-            value={gain}
-            onChange={(e) => handleGainChange(Number(e.target.value))}
-          />
-        </label>
-
-        <label>
-          <input
-            type="checkbox"
-            checked={lockRpm}
-            onChange={(e) => handleLockRpmToggle(e.target.checked)}
-          />{" "}
-          Lock RPM manual ({manualRpmValue})
-        </label>
-
-        {lockRpm && (
-          <input
-            type="range"
-            min={700}
-            max={5600}
-            step={20}
-            value={manualRpmValue}
-            onChange={(e) => handleManualRpmChange(Number(e.target.value))}
-          />
-        )}
-      </section>
-    </main>
+        </div>
+      </main>
+    </div>
   );
 }

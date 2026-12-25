@@ -5,6 +5,11 @@ import {
   type Gear,
 } from "../dsp/drivetrain";
 import { DEFAULT_CONFIG, resolveDspParams } from "../dsp/harleySpec";
+import {
+  evaluateCrankRpm,
+  rollStartSequence,
+  type StartSequenceProfile,
+} from "../dsp/starter";
 import type { EngineConfig } from "../types/engine";
 
 export interface EngineTelemetry {
@@ -19,21 +24,38 @@ export interface EngineTelemetry {
   brake: number;
   isRevLimiting: boolean;
   config: EngineConfig;
+  crankDeg: number;
+  rpmOffset: number;
+  fireF: number;
+  fireR: number;
+  isCranking: boolean;
+  startLabel: string | null;
+  qsEnabled: boolean;
+  shiftNotice: string | null;
 }
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-function isEditableElement(target: EventTarget | null): boolean {
+function isTextEntryElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
   const tag = target.tagName;
-  return (
-    tag === "INPUT" ||
-    tag === "TEXTAREA" ||
-    tag === "SELECT" ||
-    target.isContentEditable
-  );
+  if (tag === "TEXTAREA") return true;
+  if (tag === "INPUT") {
+    const type = (target as HTMLInputElement).type.toLowerCase();
+    return (
+      type === "text" ||
+      type === "search" ||
+      type === "number" ||
+      type === "email" ||
+      type === "password" ||
+      type === "url" ||
+      type === "tel"
+    );
+  }
+  return false;
 }
 
 export class HarleyEngineHost {
@@ -45,6 +67,8 @@ export class HarleyEngineHost {
   private throttleParam: AudioParam | null = null;
   private loadParam: AudioParam | null = null;
   private gainParam: AudioParam | null = null;
+  private crankingParam: AudioParam | null = null;
+  private shiftCutParam: AudioParam | null = null;
 
   private config: EngineConfig;
   private isRunning = false;
@@ -68,6 +92,27 @@ export class HarleyEngineHost {
   private gain = 0.72;
   private revCutTimer = 0;
 
+  private pointerClutchPull = 0;
+  private pointerBrake = 0;
+  private workletCrankDeg = 0;
+  private workletRpmOffset = 0;
+  private workletFireF = 0;
+  private workletFireR = 0;
+
+  private isCranking = false;
+  private crankProfile: StartSequenceProfile | null = null;
+  private crankElapsed = 0;
+  private flarePhase: "none" | "surge" | "settle" = "none";
+  private flareElapsed = 0;
+  private activeFlareThrottle = 0.85;
+  private activeSurgePeakRpm = 1850;
+  private qsEnabled = false;
+  private shiftCutTimer = 0;
+  private autoBlipTimer = 0;
+  private autoBlipTarget = 0;
+  private shiftNotice: string | null = null;
+  private shiftNoticeTimer = 0;
+
   private rafId: number | null = null;
   private lastFrameMs = 0;
   private unbindKeys: (() => void) | null = null;
@@ -86,11 +131,28 @@ export class HarleyEngineHost {
   }
 
   private getEffectiveClutchPull(): number {
-    return clamp(Math.max(this.manualClutchPull, this.keyClutchPull), 0, 1);
+    return clamp(
+      Math.max(
+        this.manualClutchPull,
+        this.keyClutchPull,
+        this.pointerClutchPull,
+      ),
+      0,
+      1,
+    );
   }
 
   private getEffectiveBrake(): number {
-    return clamp(Math.max(this.manualBrake, this.keyBrake), 0, 1);
+    return clamp(
+      Math.max(this.manualBrake, this.keyBrake, this.pointerBrake),
+      0,
+      1,
+    );
+  }
+
+  private setNotice(text: string, duration = 0.95): void {
+    this.shiftNotice = text;
+    this.shiftNoticeTimer = duration;
   }
 
   private async ensureInitialized(): Promise<void> {
@@ -142,6 +204,27 @@ export class HarleyEngineHost {
         outputChannelCount: [2],
       });
 
+      workletNode.port.onmessage = (event) => {
+        const msg = event.data as {
+          type?: string;
+          crankDeg?: number;
+          rpmOffset?: number;
+          fireF?: number;
+          fireR?: number;
+        };
+        if (msg?.type !== "telemetry") return;
+        if (typeof msg.crankDeg === "number")
+          this.workletCrankDeg = msg.crankDeg;
+        if (typeof msg.rpmOffset === "number")
+          this.workletRpmOffset = msg.rpmOffset;
+        if (typeof msg.fireF === "number" && msg.fireF > 0) {
+          this.workletFireF = Math.max(this.workletFireF, msg.fireF);
+        }
+        if (typeof msg.fireR === "number" && msg.fireR > 0) {
+          this.workletFireR = Math.max(this.workletFireR, msg.fireR);
+        }
+      };
+
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 2048;
       analyser.smoothingTimeConstant = 0.78;
@@ -157,6 +240,8 @@ export class HarleyEngineHost {
       this.throttleParam = workletNode.parameters.get("throttle") ?? null;
       this.loadParam = workletNode.parameters.get("load") ?? null;
       this.gainParam = workletNode.parameters.get("gain") ?? null;
+      this.crankingParam = workletNode.parameters.get("cranking") ?? null;
+      this.shiftCutParam = workletNode.parameters.get("shiftCut") ?? null;
 
       this.pushParamsToWorklet();
       this.syncAudioParams(this.getEffectiveThrottle(), this.load);
@@ -189,10 +274,31 @@ export class HarleyEngineHost {
     if (this.gainParam) {
       this.gainParam.value = clamp(this.gain, 0, 1);
     }
+    if (this.crankingParam) {
+      this.crankingParam.value = this.isCranking ? 1 : 0;
+    }
+    if (this.shiftCutParam) {
+      this.shiftCutParam.value = this.shiftCutTimer > 0 ? 1 : 0;
+    }
   }
 
   private stepPhysics(dt: number): { throttle: number; load: number } {
+    if (this.shiftNoticeTimer > 0) {
+      this.shiftNoticeTimer = Math.max(0, this.shiftNoticeTimer - dt);
+      if (this.shiftNoticeTimer <= 0) this.shiftNotice = null;
+    }
+    if (this.shiftCutTimer > 0) {
+      this.shiftCutTimer = Math.max(0, this.shiftCutTimer - dt);
+    }
+    if (this.autoBlipTimer > 0) {
+      this.autoBlipTimer = Math.max(0, this.autoBlipTimer - dt);
+    }
+
     if (!this.isRunning) {
+      this.isCranking = false;
+      this.crankProfile = null;
+      this.flarePhase = "none";
+      this.flareElapsed = 0;
       this.revCutTimer = 0;
       this.stallTimer = 0;
       this.rpm = Math.max(0, this.rpm - 3800 * dt);
@@ -201,8 +307,56 @@ export class HarleyEngineHost {
       return { throttle: 0, load: 0 };
     }
 
+    if (this.isCranking && this.crankProfile) {
+      this.crankElapsed += dt;
+      this.rpm = evaluateCrankRpm(this.crankProfile, this.crankElapsed);
+      this.speedMs = Math.max(0, this.speedMs - 2.6 * dt);
+      this.load = 0.2;
+
+      if (this.crankElapsed >= this.crankProfile.durationSec) {
+        const prof = this.crankProfile;
+        this.isCranking = false;
+        this.crankProfile = null;
+        this.rpm = 640;
+        this.flarePhase = "surge";
+        this.flareElapsed = 0;
+        this.activeFlareThrottle = prof.flareThrottle;
+        this.activeSurgePeakRpm = prof.surgePeakRpm;
+        this.workletNode?.port.postMessage({
+          type: "ignite",
+          strength: prof.blastStrength,
+        });
+        this.setNotice(prof.label === "NORMAL" ? "IGNITE" : prof.label, 0.95);
+      }
+
+      return { throttle: 0, load: 0.2 };
+    }
+
     const maxRpm = this.getMaxRpm();
-    const effectiveThrottle = this.isStalled ? 0 : this.getEffectiveThrottle();
+    const rawThrottle = this.isStalled ? 0 : this.getEffectiveThrottle();
+    const blipThrottle = this.autoBlipTimer > 0 ? this.autoBlipTarget : 0;
+    let effectiveThrottle = Math.max(rawThrottle, blipThrottle);
+
+    if (rawThrottle > 0.12 && this.flarePhase !== "none") {
+      this.flarePhase = "none";
+    }
+
+    if (this.flarePhase === "surge") {
+      this.flareElapsed += dt;
+      effectiveThrottle = Math.max(effectiveThrottle, this.activeFlareThrottle);
+      if (this.rpm >= this.activeSurgePeakRpm || this.flareElapsed >= 0.95) {
+        this.flarePhase = "settle";
+        this.flareElapsed = 0;
+      }
+    } else if (this.flarePhase === "settle") {
+      this.flareElapsed += dt;
+      const decay = Math.max(0, 1 - this.flareElapsed / 0.45);
+      effectiveThrottle = Math.max(effectiveThrottle, 0.18 * decay);
+      if (decay <= 0) {
+        this.flarePhase = "none";
+      }
+    }
+
     const effectiveClutch = this.getEffectiveClutchPull();
     const effectiveBrake = this.getEffectiveBrake();
     const throttleRate = clamp(
@@ -244,13 +398,16 @@ export class HarleyEngineHost {
       rpm: this.rpm,
       speedMs: this.speedMs,
       gear: this.gear,
-      clutchPull: effectiveClutch,
+      clutchPull:
+        this.autoBlipTimer > 0
+          ? Math.max(effectiveClutch, 0.65)
+          : effectiveClutch,
       throttle: effectiveThrottle,
       brake: effectiveBrake,
       throttleRate,
       idleRpm,
       config: this.config,
-      isRevLimiting: this.revCutTimer > 0,
+      isRevLimiting: this.revCutTimer > 0 || this.shiftCutTimer > 0,
       isStalled: this.isStalled,
       dt,
     });
@@ -299,6 +456,15 @@ export class HarleyEngineHost {
       const applied = this.stepPhysics(dt);
       this.syncAudioParams(applied.throttle, applied.load);
 
+      const fireDecay = Math.exp(-dt / 0.085);
+      this.workletFireF *= fireDecay;
+      this.workletFireR *= fireDecay;
+      if (!this.isRunning && this.rpm < 150) {
+        this.workletRpmOffset = 0;
+        this.workletFireF = 0;
+        this.workletFireR = 0;
+      }
+
       if (!this.isRunning && this.rpm <= 0 && this.speedMs <= 0.01) {
         this.rafId = null;
         return;
@@ -327,7 +493,17 @@ export class HarleyEngineHost {
     this.isRunning = true;
 
     if (this.manualRpm === null && this.rpm < 450) {
-      this.rpm = clamp(this.config.idleRpm, 750, 1250);
+      this.crankProfile = rollStartSequence(this.config);
+      this.crankElapsed = 0;
+      this.isCranking = true;
+      this.rpm = 110;
+      this.setNotice(
+        `CRANK ${this.crankProfile.label}`,
+        this.crankProfile.durationSec + 0.2,
+      );
+    } else {
+      this.isCranking = false;
+      this.crankProfile = null;
     }
 
     this.startLoop();
@@ -340,6 +516,16 @@ export class HarleyEngineHost {
     this.keyThrottle = 0;
     this.keyBrake = 0;
     this.revCutTimer = 0;
+
+    this.isCranking = false;
+    this.crankProfile = null;
+    this.crankElapsed = 0;
+    this.flarePhase = "none";
+    this.flareElapsed = 0;
+    this.shiftCutTimer = 0;
+    this.autoBlipTimer = 0;
+    this.shiftNotice = null;
+    this.shiftNoticeTimer = 0;
 
     if (immediate) {
       this.rpm = 0;
@@ -366,8 +552,74 @@ export class HarleyEngineHost {
     this.manualBrake = clamp(value, 0, 1);
   }
 
+  setPointerClutch(active: boolean): void {
+    this.pointerClutchPull = active ? 1 : 0;
+  }
+
+  setPointerBrake(active: boolean): void {
+    this.pointerBrake = active ? 1 : 0;
+  }
+
+  setQuickshifter(enabled: boolean): void {
+    this.qsEnabled = enabled;
+    this.setNotice(enabled ? "QS ON" : "QS OFF", 0.7);
+  }
+
   setGear(gear: Gear): void {
-    this.gear = clamp(gear, 0, 6) as Gear;
+    const target = clamp(gear, 0, 6) as Gear;
+    if (target === this.gear) return;
+
+    const clutchPulled = this.getEffectiveClutchPull() >= 0.45;
+
+    if (!this.isRunning) {
+      this.gear = target;
+      return;
+    }
+
+    if (this.gear === 0 && target > 0) {
+      if (!clutchPulled) {
+        this.setNotice("CLUTCH REQ");
+        return;
+      }
+      this.gear = target;
+      return;
+    }
+
+    if (target === 0) {
+      const lowSpeedNeutral = this.gear <= 2 && speedMsToKmh(this.speedMs) < 16;
+      if (clutchPulled || lowSpeedNeutral) {
+        this.gear = 0;
+        return;
+      }
+      this.setNotice("CLUTCH REQ");
+      return;
+    }
+
+    if (clutchPulled) {
+      this.gear = target;
+      return;
+    }
+
+    if (this.qsEnabled && !this.isCranking) {
+      if (target > this.gear) {
+        this.gear = target;
+        this.shiftCutTimer = 0.072;
+        this.setNotice("QS CUT", 0.45);
+      } else {
+        this.gear = target;
+        this.autoBlipTimer = 0.105;
+        this.autoBlipTarget = clamp(
+          0.72 + (target <= 2 ? 0.12 : 0.04),
+          0.7,
+          0.86,
+        );
+        this.rpm = Math.min(this.getMaxRpm() - 120, this.rpm + 360);
+        this.setNotice("AUTO-BLIP", 0.45);
+      }
+      return;
+    }
+
+    this.setNotice("CLUTCH / QS");
   }
 
   shiftGear(delta: 1 | -1): void {
@@ -402,6 +654,14 @@ export class HarleyEngineHost {
       brake: this.getEffectiveBrake(),
       isRevLimiting: this.revCutTimer > 0,
       config: { ...this.config },
+      crankDeg: this.workletCrankDeg,
+      rpmOffset: this.workletRpmOffset,
+      fireF: this.workletFireF,
+      fireR: this.workletFireR,
+      isCranking: this.isCranking,
+      startLabel: this.crankProfile?.label ?? null,
+      qsEnabled: this.qsEnabled,
+      shiftNotice: this.shiftNotice,
     };
   }
 
@@ -420,7 +680,7 @@ export class HarleyEngineHost {
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (isEditableElement(event.target)) return;
+      if (isTextEntryElement(event.target)) return;
 
       const code = event.code;
       if (code === "Space" || code === "KeyW") {
@@ -508,6 +768,8 @@ export class HarleyEngineHost {
     this.throttleParam = null;
     this.loadParam = null;
     this.gainParam = null;
+    this.crankingParam = null;
+    this.shiftCutParam = null;
 
     if (this.ctx) {
       const ctxToClose = this.ctx;

@@ -143,6 +143,20 @@ class V45Processor extends AudioWorkletProcessor {
         maxValue: 1,
         automationRate: "k-rate",
       },
+      {
+        name: "cranking",
+        defaultValue: 0,
+        minValue: 0,
+        maxValue: 1,
+        automationRate: "k-rate",
+      },
+      {
+        name: "shiftCut",
+        defaultValue: 0,
+        minValue: 0,
+        maxValue: 1,
+        automationRate: "k-rate",
+      },
     ];
   }
 
@@ -195,10 +209,75 @@ class V45Processor extends AudioWorkletProcessor {
     this.dcPrevX = [0, 0];
     this.dcPrevY = [0, 0];
 
+    this.telSamples = 0;
+    this.telInterval = Math.max(256, Math.round(this.sr / 60));
+    this.pendingFireF = 0;
+    this.pendingFireR = 0;
+
+    this.starterPhase = 0;
+    this.starterSvf = createSvf();
+    this.prevShiftCut = 0;
+    this.prevCranking = 0;
+    this.solenoidAge = 1;
+    this.solenoidSvf = createSvf();
+
+    this.chugSlots = [
+      {
+        active: false,
+        age: 0,
+        phase: 0,
+        freq: 72,
+        noiseFreq: 680,
+        amp: 0,
+        dur: 0.14,
+        cylIdx: 0,
+      },
+      {
+        active: false,
+        age: 0,
+        phase: 0,
+        freq: 72,
+        noiseFreq: 680,
+        amp: 0,
+        dur: 0.14,
+        cylIdx: 0,
+      },
+    ];
+    this.chugCursor = 0;
+    this.chugSvfF = createSvf();
+    this.chugSvfR = createSvf();
+    this.chugLpF = createSvf();
+    this.chugLpR = createSvf();
+
+    this.igniteAge = 1;
+    this.igniteStrength = 1;
+    this.igniteSubPhase = 0;
+    this.igniteSvf = createSvf();
+    this.igniteSubSvf = createSvf();
+
     this.port.onmessage = (event) => {
       const msg = event.data;
-      if (msg && msg.type === "config" && msg.params) {
+      if (!msg) return;
+      if (msg.type === "config" && msg.params) {
         this.params = { ...this.params, ...msg.params };
+      } else if (msg.type === "ignite") {
+        this.igniteAge = 0;
+        this.igniteStrength = clamp(
+          typeof msg.strength === "number" ? msg.strength : 1,
+          0.7,
+          1.5,
+        );
+        this.igniteSubPhase = 0;
+        this.blipBloom = 1;
+        this.pendingFireF = Math.max(this.pendingFireF, 1.45);
+        this.pendingFireR = Math.max(this.pendingFireR, 1.25);
+        this.fireCylinder(
+          0,
+          Math.max(540, this.smoothRpm),
+          0.96,
+          1,
+          1.65 * this.igniteStrength,
+        );
       }
     };
   }
@@ -216,7 +295,74 @@ class V45Processor extends AudioWorkletProcessor {
     return this.nextRand() * 2 - 1;
   }
 
-  fireCylinder(cylIdx, rpmNow, loadNow, bloomNow) {
+  triggerAirChug(cylIdx, rpmNow) {
+    const p = this.params;
+    const cursor = this.chugCursor;
+    const slot = this.chugSlots[cursor];
+    this.chugCursor = cursor ^ 1;
+
+    const rpmScale = clamp(rpmNow / 200, 0.65, 1.55);
+    slot.active = true;
+    slot.age = 0;
+    slot.phase = 0;
+    slot.freq = clamp(p.pulsePitchHz * 1.18 + this.nextNoise() * 4, 48, 88);
+    slot.noiseFreq = clamp(
+      (p.lpfIdleHz > 800 ? 780 : 590) + this.nextNoise() * 65,
+      420,
+      920,
+    );
+    slot.amp =
+      clamp(0.88 + this.nextRand() * 0.28, 0.72, 1.26) *
+      (cylIdx === 0 ? 1 : 0.94);
+    slot.dur = clamp(0.165 / Math.pow(rpmScale, 0.55), 0.095, 0.22);
+    slot.cylIdx = cylIdx;
+  }
+
+  sampleAirChugs(dt) {
+    let front = 0;
+    let rear = 0;
+    for (let i = 0; i < 2; i++) {
+      const slot = this.chugSlots[i];
+      if (!slot.active) continue;
+
+      const t = slot.age;
+      if (t >= slot.dur) {
+        slot.active = false;
+        continue;
+      }
+
+      const u = t / slot.dur;
+      const swellEnv =
+        Math.sin(Math.min(1, u / 0.28) * Math.PI * 0.5) *
+        Math.exp(-Math.max(0, t - slot.dur * 0.16) / (slot.dur * 0.34));
+      const toneEnv =
+        (1 - Math.exp(-t / 0.011)) * Math.exp(-t / (slot.dur * 0.28));
+
+      const instFreq = slot.freq * (1.28 - 0.56 * u);
+      slot.phase += Math.PI * 2 * instFreq * dt;
+      const thoom = Math.sin(slot.phase) * toneEnv * 0.86;
+
+      const sweepFc = clamp(
+        slot.noiseFreq * Math.exp(-u * 1.65) + 125,
+        130,
+        1100,
+      );
+      const svf = slot.cylIdx === 0 ? this.chugSvfF : this.chugSvfR;
+      const lp = slot.cylIdx === 0 ? this.chugLpF : this.chugLpR;
+      const rawAir = this.nextNoise() * swellEnv;
+      const whoosh = processSvf(svf, rawAir, sweepFc, 1.35, this.sr).bp * 1.7;
+      const puffLow = processSvf(lp, rawAir, 210, 0.85, this.sr).lp * 1.15;
+
+      const sig = (thoom + whoosh + puffLow) * slot.amp;
+      if (slot.cylIdx === 0) front += sig;
+      else rear += sig;
+
+      slot.age += dt;
+    }
+    return { front, rear };
+  }
+
+  fireCylinder(cylIdx, rpmNow, loadNow, bloomNow, ampScale = 1) {
     const p = this.params;
     const lugVar = rpmNow < 2200 && loadNow > 0.5 ? 0.035 * loadNow : 0;
     const jitter = this.nextNoise() * (p.jitterAmount + lugVar);
@@ -264,10 +410,20 @@ class V45Processor extends AudioWorkletProcessor {
     );
     slot.dropHz = p.punchDropHz * (0.72 + loadNow * 0.56 + bloomNow * 0.34);
     slot.dropSec = Math.max(0.008, p.punchDropMs / 1000);
-    slot.amp = clamp(lopeAmp * pressureAmp * (1 + jitter), 0.15, 1.85);
+    slot.amp =
+      clamp(lopeAmp * pressureAmp * (1 + jitter), 0.15, 1.85) * ampScale;
     slot.noiseAmp = slot.amp * (0.45 + loadNow * 0.58);
 
-    this.valveEnv = Math.min(1.4, this.valveEnv + 0.72 + rpmNorm * 0.38);
+    this.valveEnv = Math.min(
+      1.4,
+      this.valveEnv + (0.72 + rpmNorm * 0.38) * Math.max(0.3, ampScale),
+    );
+
+    if (cylIdx === 0) {
+      this.pendingFireF = Math.max(this.pendingFireF, clamp(slot.amp, 0, 1.5));
+    } else {
+      this.pendingFireR = Math.max(this.pendingFireR, clamp(slot.amp, 0, 1.5));
+    }
   }
 
   sampleCylinder(cylIdx, rpmNow, dt) {
@@ -338,6 +494,8 @@ class V45Processor extends AudioWorkletProcessor {
     const targetThrottle = parameters.throttle[0];
     const targetLoad = parameters.load[0];
     const targetGain = parameters.gain[0];
+    const targetCranking = parameters.cranking[0];
+    const targetShiftCut = parameters.shiftCut[0];
 
     const rpmSmoothCoeff = 1 - Math.exp(-dt / 0.03);
     const throttleSmoothCoeff = 1 - Math.exp(-dt / 0.025);
@@ -375,7 +533,20 @@ class V45Processor extends AudioWorkletProcessor {
       }
       this.blipBloom *= bloomDecay;
 
-      if (this.smoothRpm < 150) {
+      const shiftCutActive = targetShiftCut >= 0.5;
+      if (shiftCutActive && this.prevShiftCut < 0.5 && this.smoothRpm > 1400) {
+        this.popAge = 0;
+        this.popAmp =
+          (0.45 + this.nextRand() * 0.35) * Math.max(0.45, p.decelPopGain);
+      }
+      this.prevShiftCut = targetShiftCut;
+
+      if (targetCranking >= 0.5 && this.prevCranking < 0.5) {
+        this.solenoidAge = 0;
+      }
+      this.prevCranking = targetCranking;
+
+      if (this.smoothRpm < 60 && targetCranking < 0.5) {
         outL[i] = 0;
         if (outR) outR[i] = 0;
         continue;
@@ -401,7 +572,22 @@ class V45Processor extends AudioWorkletProcessor {
           ? fireDeg >= prevDeg || fireDeg < nextDeg - 720
           : fireDeg >= prevDeg && fireDeg < nextDeg;
         if (hit) {
-          this.fireCylinder(c, effectiveRpm, effectiveLoad, this.blipBloom);
+          const isCrank = targetCranking >= 0.5;
+          if (isCrank) {
+            this.triggerAirChug(c, effectiveRpm);
+            if (effectiveRpm > 310) {
+              this.fireCylinder(c, effectiveRpm, 0.45, 0.2, 0.58);
+            }
+          } else {
+            const ampScale = shiftCutActive ? 0.06 : 1;
+            this.fireCylinder(
+              c,
+              effectiveRpm,
+              effectiveLoad,
+              this.blipBloom,
+              ampScale,
+            );
+          }
         }
       }
 
@@ -410,15 +596,48 @@ class V45Processor extends AudioWorkletProcessor {
       const cylF = this.sampleCylinder(0, effectiveRpm, dt);
       const cylR = this.sampleCylinder(1, effectiveRpm, dt);
 
+      if (shiftCutActive) {
+        cylF.exhaust *= 0.14;
+        cylF.sub *= 0.12;
+        cylR.exhaust *= 0.14;
+        cylR.sub *= 0.12;
+      }
+
+      const air = this.sampleAirChugs(dt);
+
+      let igniteExhaust = 0;
+      let igniteSub = 0;
+      if (this.igniteAge < 0.24) {
+        const t = this.igniteAge;
+        const blastEnv = Math.exp(-t / 0.052);
+        const subEnv = (1 - Math.exp(-t / 0.0022)) * Math.exp(-t / 0.095);
+        const instSub = 36 + 132 * Math.exp(-t / 0.024);
+        this.igniteSubPhase += Math.PI * 2 * instSub * dt;
+        igniteSub =
+          Math.sin(this.igniteSubPhase) * subEnv * 1.45 * this.igniteStrength;
+
+        const blastFc = clamp(2400 * Math.exp(-t / 0.048) + 240, 220, 2800);
+        const rawBlast =
+          this.nextNoise() * blastEnv * 1.35 * this.igniteStrength;
+        const barkBlast =
+          processSvf(this.igniteSvf, rawBlast, blastFc, 1.15, this.sr).bp * 1.5;
+        const chestBlast =
+          processSvf(this.igniteSubSvf, rawBlast, 180, 0.9, this.sr).lp * 1.1;
+        igniteExhaust =
+          (barkBlast + chestBlast) * (p.lpfIdleHz > 800 ? 1.18 : 0.92);
+
+        this.igniteAge += dt;
+      }
+
       const pipeFront = processDelay(
         this.delayFront,
-        cylF.exhaust,
+        cylF.exhaust + air.front * 0.72 + igniteExhaust * 0.45,
         frontDelaySamples,
         p.pipeFeedback * 0.72,
       );
       const pipeRear = processDelay(
         this.delayRear,
-        cylR.exhaust,
+        cylR.exhaust + air.rear * 0.72 + igniteExhaust * 0.45,
         rearDelaySamples,
         p.pipeFeedback * 0.72,
       );
@@ -535,14 +754,26 @@ class V45Processor extends AudioWorkletProcessor {
         ).lp;
 
         const pan = p.dualPan;
-        leftExhaust = chF * (0.5 + pan) + chR * (0.5 - pan);
-        rightExhaust = chF * (0.5 - pan) + chR * (0.5 + pan);
+        leftExhaust =
+          chF * (0.5 + pan) +
+          chR * (0.5 - pan) +
+          igniteExhaust * 0.55 +
+          air.front * 0.24 +
+          air.rear * 0.14;
+        rightExhaust =
+          chF * (0.5 - pan) +
+          chR * (0.5 + pan) +
+          igniteExhaust * 0.55 +
+          air.front * 0.14 +
+          air.rear * 0.24;
         leftSub =
           (cleanSubF * (0.5 + pan * 0.6) + cleanSubR * (0.5 - pan * 0.6)) *
-          subGain;
+            subGain +
+          igniteSub * 0.9;
         rightSub =
           (cleanSubF * (0.5 - pan * 0.6) + cleanSubR * (0.5 + pan * 0.6)) *
-          subGain;
+            subGain +
+          igniteSub * 0.9;
       } else {
         const merged = pipeFront + pipeRear + popSample;
         const collected = processDelay(
@@ -585,11 +816,17 @@ class V45Processor extends AudioWorkletProcessor {
             this.sr,
           ).lp * subGain;
 
-        const mono = lpf + bark * barkMix + body * bodyMix + bass * bassMix;
+        const mono =
+          lpf +
+          bark * barkMix +
+          body * bodyMix +
+          bass * bassMix +
+          igniteExhaust * 0.55 +
+          (air.front + air.rear) * 0.2;
         leftExhaust = mono;
         rightExhaust = mono;
-        leftSub = cleanSub;
-        rightSub = cleanSub;
+        leftSub = cleanSub + igniteSub * 0.9;
+        rightSub = cleanSub + igniteSub * 0.9;
       }
 
       const pressureBloom = 1 + effectiveLoad * p.pressureBloomGain * 0.32;
@@ -615,15 +852,76 @@ class V45Processor extends AudioWorkletProcessor {
           this.sr,
         ).bp * p.intakeGain;
 
+      let solenoidSig = 0;
+      if (this.solenoidAge < 0.028) {
+        const sEnv = Math.exp(-this.solenoidAge / 0.0055);
+        solenoidSig = processSvf(
+          this.solenoidSvf,
+          this.nextNoise() * sEnv * 0.95,
+          1450,
+          1.8,
+          this.sr,
+        ).bp;
+        this.solenoidAge += dt;
+      }
+
+      let starterSig = 0;
+      if (targetCranking > 0.01) {
+        const rpmRatio = clamp(this.smoothRpm / 200, 0.4, 1.8);
+        const motorFreq = 86 + rpmRatio * 48;
+        this.starterPhase += Math.PI * 2 * motorFreq * dt;
+        const rumble =
+          Math.sin(this.starterPhase) * 0.55 +
+          Math.sin(this.starterPhase * 1.98) * 0.25;
+        const gearGrind = processSvf(
+          this.starterSvf,
+          this.nextNoise() * 0.45,
+          460 + rpmRatio * 180,
+          1.6,
+          this.sr,
+        ).bp;
+        const compLoad =
+          0.52 +
+          0.48 *
+            Math.pow(
+              Math.max(0, Math.cos((this.crankDeg * Math.PI) / 180)),
+              1.5,
+            );
+        starterSig =
+          (rumble * 0.14 + gearGrind * 0.16) * targetCranking * compLoad;
+      }
+
       const gain = this.smoothGain * 0.56 * pressureBloom;
       const rawL = softLimit(
-        (this.dcBlock(leftExhaust + leftSub, 0) + valveClick + intakeSig) *
+        (this.dcBlock(leftExhaust + leftSub, 0) +
+          valveClick +
+          intakeSig +
+          starterSig +
+          solenoidSig) *
           gain,
       );
       const rawR = softLimit(
-        (this.dcBlock(rightExhaust + rightSub, 1) + valveClick + intakeSig) *
+        (this.dcBlock(rightExhaust + rightSub, 1) +
+          valveClick +
+          intakeSig +
+          starterSig +
+          solenoidSig) *
           gain,
       );
+
+      this.telSamples += 1;
+      if (this.telSamples >= this.telInterval) {
+        this.telSamples = 0;
+        this.port.postMessage({
+          type: "telemetry",
+          crankDeg: this.crankDeg,
+          rpmOffset: this.rpmOffset,
+          fireF: this.pendingFireF,
+          fireR: this.pendingFireR,
+        });
+        this.pendingFireF = 0;
+        this.pendingFireR = 0;
+      }
 
       outL[i] = rawL;
       if (outR) outR[i] = rawR;
